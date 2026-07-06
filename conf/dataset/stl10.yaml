@@ -1,0 +1,6 @@
+name: stl10
+root: /home/ivsp/lab/1.study/dataset/stl10
+backend: torchvision
+split: ${quickstart.split}
+num_classes: 10
+download: true

@@ -1,0 +1,5 @@
+name: cifar10
+root: /home/ivsp/lab/1.study/dataset/cifar10
+backend: torchvision
+num_classes: 10
+download: true

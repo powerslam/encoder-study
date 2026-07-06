@@ -1,0 +1,48 @@
+defaults:
+  - dataset: imagenet
+  - _self_
+
+seed: 42
+
+loader:
+  split: train
+  batch_size: 64
+  num_workers: 8
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2
+  drop_last: false
+
+transforms:
+  image_size: 224
+  resize_size: 256
+  interpolation: bilinear
+  train_augment: false
+  normalize: false
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+
+train:
+  epochs: 1
+  max_batches: 1
+  log_every: 1
+
+loss:
+  name: mse
+
+optimizer:
+  name: adam
+  lr: 0.001
+  momentum: 0.9
+
+encoder:
+  latent_dim: 256
+
+decoder:
+  latent_dim: 256
+
+hydra:
+  run:
+    dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}
+  job:
+    chdir: false

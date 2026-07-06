@@ -1,0 +1,23 @@
+name: imagenet1k
+root: /home/ivsp/lab/1.study/dataset/imagenet_data
+
+# auto: prefer local Parquet shards when present, otherwise ImageFolder train/val.
+# parquet_arrow/parquet: local Hugging Face Parquet shards through pyarrow, no HF cache required.
+# hf_parquet: Hugging Face datasets reader, useful when you want datasets.Dataset features.
+# imagefolder: torchvision.datasets.ImageFolder-compatible train/val folders.
+backend: auto
+
+parquet_dir: ${dataset.root}/data
+cache_dir: /tmp/encoder-study-hf-cache
+train_glob: train-*.parquet
+val_glob: validation-*.parquet
+test_glob: test-*.parquet
+image_column: image
+label_column: label
+max_samples: null
+
+train_dir: ${dataset.root}/train
+val_dir: ${dataset.root}/val
+test_dir: ${dataset.root}/test
+num_classes: 1000
+download: false
