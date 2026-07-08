@@ -12,12 +12,13 @@ def build_dataloader(cfg: Any, split: str | None = None):
     torch = _require("torch", "Install PyTorch before building DataLoaders.")
     split_name = split or cfg.loader.split
     dataset = build_dataset(cfg, split_name)
+    is_iterable = isinstance(dataset, torch.utils.data.IterableDataset)
 
     loader_cfg = cfg.loader
     num_workers = int(loader_cfg.num_workers)
     kwargs = {
         "batch_size": int(loader_cfg.batch_size),
-        "shuffle": split_name in {"train", "training"},
+        "shuffle": split_name in {"train", "training"} and not is_iterable,
         "num_workers": num_workers,
         "pin_memory": bool(loader_cfg.pin_memory),
         "drop_last": bool(loader_cfg.drop_last),
@@ -43,12 +44,14 @@ def build_dataset(cfg: Any, split: str):
 
 def _build_imagenet_dataset(cfg: Any, split: str):
     backend = _resolve_imagenet_backend(cfg.dataset, split)
-    if backend in {"parquet", "parquet_arrow"}:
-        return _build_imagenet_parquet_arrow(cfg, split)
-    if backend == "hf_parquet":
-        return _build_imagenet_hf_parquet(cfg, split)
+    if backend in {"hf", "hf_datasets", "hf_parquet"}:
+        return _build_imagenet_hf_dataset(cfg, split)
+    if backend in {"torchvision", "torchvision_imagenet", "imagenet"}:
+        return _build_torchvision_imagenet(cfg, split)
     if backend == "imagefolder":
         return _build_imagefolder(cfg, split)
+    if backend in {"parquet", "parquet_arrow"}:
+        return _build_imagenet_parquet_arrow(cfg, split)
     raise ValueError(f"Unsupported ImageNet backend: {backend}")
 
 
@@ -57,17 +60,20 @@ def _resolve_imagenet_backend(dataset_cfg: Any, split: str) -> str:
     if requested != "auto":
         return requested
 
+    if _hf_dataset_dir_ready(dataset_cfg):
+        return "hf_datasets"
+
+    image_dir = _imagefolder_dir(dataset_cfg, split)
+    if _imagefolder_ready(image_dir):
+        return "imagefolder"
+
     parquet_pattern = _parquet_pattern(dataset_cfg, split)
     if glob.glob(parquet_pattern):
         return "parquet_arrow"
 
-    image_dir = _imagefolder_dir(dataset_cfg, split)
-    if image_dir.exists():
-        return "imagefolder"
-
     raise FileNotFoundError(
-        "Could not find local ImageNet data. Checked Parquet pattern "
-        f"{parquet_pattern!r} and ImageFolder directory {str(image_dir)!r}."
+        "Could not find local ImageNet data. Checked ImageFolder directory "
+        f"{str(image_dir)!r} and Parquet pattern {parquet_pattern!r}."
     )
 
 
@@ -87,24 +93,43 @@ def _build_imagenet_parquet_arrow(cfg: Any, split: str):
     )
 
 
-def _build_imagenet_hf_parquet(cfg: Any, split: str):
+def _build_imagenet_hf_dataset(cfg: Any, split: str):
     datasets = _require(
         "datasets",
         "Install `datasets` to read local ImageNet Parquet shards.",
     )
-    data_files = sorted(glob.glob(_parquet_pattern(cfg.dataset, split)))
-    if not data_files:
-        raise FileNotFoundError(f"No Parquet shards matched {_parquet_pattern(cfg.dataset, split)!r}")
-
-    hf_dataset = datasets.load_dataset(
-        "parquet",
-        data_files={split: data_files},
-        split=split,
-        cache_dir=str(cfg.dataset.cache_dir),
-    )
     transform = _build_transform(cfg, train=split in {"train", "training"})
     image_column = str(cfg.dataset.image_column)
     label_column = str(cfg.dataset.label_column)
+    hf_split = _hf_split(split)
+    streaming = bool(cfg.dataset.get("streaming", False))
+    max_samples = cfg.dataset.get("max_samples")
+
+    hf_dataset = _load_hf_dataset(
+        datasets=datasets,
+        dataset_cfg=cfg.dataset,
+        split=split,
+        hf_split=hf_split,
+        streaming=streaming,
+    )
+
+    if streaming:
+        if split in {"train", "training"}:
+            hf_dataset = hf_dataset.shuffle(
+                buffer_size=int(cfg.dataset.get("shuffle_buffer_size", 10_000)),
+                seed=int(cfg.get("seed", 0)),
+            )
+        if max_samples is not None:
+            hf_dataset = hf_dataset.take(int(max_samples))
+        return _build_hf_streaming_dataset(
+            hf_dataset=hf_dataset,
+            image_column=image_column,
+            label_column=label_column,
+            transform=transform,
+        )
+
+    if max_samples is not None:
+        hf_dataset = hf_dataset.select(range(min(len(hf_dataset), int(max_samples))))
 
     def transform_batch(batch: dict[str, Any]) -> dict[str, Any]:
         images = batch[image_column]
@@ -120,6 +145,59 @@ def _build_imagenet_hf_parquet(cfg: Any, split: str):
         return {key: value[0] for key, value in out.items()} if single else out
 
     return hf_dataset.with_transform(transform_batch)
+
+
+def _load_hf_dataset(
+    datasets: Any,
+    dataset_cfg: Any,
+    split: str,
+    hf_split: str,
+    streaming: bool,
+):
+    load_kwargs = {
+        "split": hf_split,
+        "streaming": streaming,
+        "cache_dir": str(dataset_cfg.cache_dir),
+    }
+
+    try:
+        return datasets.load_dataset(str(dataset_cfg.root), **load_kwargs)
+    except Exception as root_exc:
+        data_files = sorted(glob.glob(_parquet_pattern(dataset_cfg, split)))
+        if not data_files:
+            raise FileNotFoundError(f"No Parquet shards matched {_parquet_pattern(dataset_cfg, split)!r}") from root_exc
+        return datasets.load_dataset(
+            "parquet",
+            data_files={hf_split: data_files},
+            **load_kwargs,
+        )
+
+
+def _build_hf_streaming_dataset(
+    hf_dataset: Any,
+    image_column: str,
+    label_column: str,
+    transform: Any,
+):
+    torch = _require("torch", "Install PyTorch before building streaming datasets.")
+
+    class HFStreamingImageNetDataset(torch.utils.data.IterableDataset):
+        def __iter__(self):
+            dataset = hf_dataset
+            worker_info = torch.utils.data.get_worker_info()
+            if worker_info is not None and hasattr(dataset, "shard"):
+                dataset = dataset.shard(
+                    num_shards=worker_info.num_workers,
+                    index=worker_info.id,
+                )
+
+            for item in dataset:
+                yield {
+                    "image": transform(_decode_image(item[image_column])),
+                    "label": int(item[label_column]),
+                }
+
+    return HFStreamingImageNetDataset()
 
 
 class ImageNetParquetDataset:
@@ -211,6 +289,16 @@ def _build_imagefolder(cfg: Any, split: str):
     return torchvision.datasets.ImageFolder(root=str(image_dir), transform=transform)
 
 
+def _build_torchvision_imagenet(cfg: Any, split: str):
+    torchvision = _require("torchvision", "Install torchvision to use ImageNet datasets.")
+    transform = _build_transform(cfg, train=split in {"train", "training"})
+    return torchvision.datasets.ImageNet(
+        root=str(cfg.dataset.root),
+        split=_torchvision_imagenet_split(split),
+        transform=transform,
+    )
+
+
 def _build_cifar10_dataset(cfg: Any, split: str):
     torchvision = _require("torchvision", "Install torchvision to use CIFAR-10.")
     transform = _build_transform(cfg, train=split in {"train", "training"})
@@ -299,6 +387,24 @@ def _imagefolder_dir(dataset_cfg: Any, split: str) -> Path:
     return Path(dataset_cfg.test_dir)
 
 
+def _imagefolder_ready(image_dir: Path) -> bool:
+    if not image_dir.exists():
+        return False
+    return any(path.is_dir() for path in image_dir.iterdir())
+
+
+def _hf_dataset_dir_ready(dataset_cfg: Any) -> bool:
+    data_dir = Path(dataset_cfg.root) / "data"
+    if not data_dir.exists():
+        return False
+    patterns = [
+        str(data_dir / str(dataset_cfg.train_glob)),
+        str(data_dir / str(dataset_cfg.val_glob)),
+        str(data_dir / str(dataset_cfg.test_glob)),
+    ]
+    return any(glob.glob(pattern) for pattern in patterns)
+
+
 def _normalize_split(split: str) -> str:
     split_name = split.lower()
     if split_name in {"train", "training"}:
@@ -308,6 +414,20 @@ def _normalize_split(split: str) -> str:
     if split_name == "test":
         return "test"
     raise ValueError(f"Unsupported split: {split}")
+
+
+def _torchvision_imagenet_split(split: str) -> str:
+    split_key = _normalize_split(split)
+    if split_key == "test":
+        raise ValueError("torchvision.datasets.ImageNet supports only train and val splits.")
+    return split_key
+
+
+def _hf_split(split: str) -> str:
+    split_key = _normalize_split(split)
+    if split_key == "val":
+        return "validation"
+    return split_key
 
 
 def _cumulative_offsets(counts: list[int]) -> list[int]:
