@@ -2,3 +2,6 @@ __pycache__/
 *.py[cod]
 outputs/
 multirun/
+wandb/
+test_outputs/
+checkpoints/
