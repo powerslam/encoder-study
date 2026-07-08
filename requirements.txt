@@ -12,3 +12,4 @@ torchmetrics>=1.4
 tqdm>=4.66
 scikit-learn>=1.5
 rich>=13.7
+fvcore>=0.1.5
