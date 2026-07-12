@@ -11,6 +11,9 @@ import torch.nn as nn
 import torch.optim as optim
 
 from model.auto_encoder import AutoEncoder
+from model.loss import ReconstructionLoss
+from model.loss import VAELoss
+from model.vae import VAE
 from util.data import build_dataloader
 
 LOG = logging.getLogger("util.train")
@@ -85,7 +88,7 @@ def train(cfg: Any, wandb_run: Any = None) -> None:
     while global_step < max_steps:
         for batch in loader:
             start = time.time()
-            loss_value, global_step = train_one_step(
+            loss_values, global_step = train_one_step(
                 model=model,
                 batch=batch,
                 criterion=criterion,
@@ -96,24 +99,38 @@ def train(cfg: Any, wandb_run: Any = None) -> None:
             log_every_time += time.time() - start
 
             if wandb_run is not None:
-                wandb_run.log({ "train/loss": loss_value }, step=global_step)
+                wandb_run.log(_prefix_metrics("train", loss_values), step=global_step)
 
             if global_step % log_every == 0:
-                LOG.info(f"step={global_step}/{max_steps} loss={loss_value:.6f} time={log_every_time:.6f}")
+                LOG.info(
+                    "step=%s/%s loss=%.6f%s time=%.6f",
+                    global_step,
+                    max_steps,
+                    loss_values["loss"],
+                    _format_extra_metrics(loss_values),
+                    log_every_time,
+                )
                 log_every_time = 0.
 
             if global_step % eval_every_steps == 0 or global_step >= max_steps:
-                val_loss = validate(
+                val_metrics = validate(
                     model=model,
                     loader=val_loader,
                     criterion=criterion,
-                    device=device
+                    device=device,
+                    global_step=global_step,
                 )
                 
-                LOG.info(f"step={global_step}/{max_steps} val_loss={val_loss:.6f}")
+                LOG.info(
+                    "step=%s/%s val_loss=%.6f%s",
+                    global_step,
+                    max_steps,
+                    val_metrics["loss"],
+                    _format_extra_metrics(val_metrics),
+                )
 
                 if wandb_run is not None:
-                    wandb_run.log({ "val/loss": val_loss }, step=global_step)
+                    wandb_run.log(_prefix_metrics("val", val_metrics), step=global_step)
 
             if should_save_checkpoint(cfg, global_step, max_steps):
                 save_checkpoint(
@@ -129,15 +146,29 @@ def train(cfg: Any, wandb_run: Any = None) -> None:
 
 
 def build_model(cfg: Any) -> nn.Module:
-    return AutoEncoder(cfg)
+    model_type = str(cfg.model.get("type", "auto_encoder")).lower()
+    if model_type in {"auto_encoder", "ae"}:
+        return AutoEncoder(cfg)
+    if model_type == "vae":
+        return VAE(cfg)
+    raise ValueError(f"Unsupported model type: {model_type}")
 
 
 def build_loss(cfg: Any) -> nn.Module:
     name = str(cfg.loss.name).lower()
+    if name == "vae":
+        return VAELoss(
+            reconstruction=str(cfg.loss.get("reconstruction", "l1")),
+            beta=float(cfg.loss.get("beta", 1.0)),
+            beta_start=float(cfg.loss.get("beta_start", 0.0)),
+            beta_warmup_steps=int(cfg.loss.get("beta_warmup_steps", 0)),
+        )
     if name == "mse":
-        return nn.MSELoss()
+        return ReconstructionLoss("mse")
     if name == "l1":
-        return nn.L1Loss()
+        return ReconstructionLoss("l1")
+    if name == "bce":
+        return ReconstructionLoss("bce")
     raise ValueError(f"Unsupported loss: {cfg.loss.name}")
 
 
@@ -237,18 +268,19 @@ def train_one_step(
     optimizer: optim.Optimizer,
     device: torch.device,
     global_step: int,
-) -> tuple[float, int]:
+) -> tuple[dict[str, float], int]:
     model.train()
     images, _ = _extract_batch(batch)
     images = images.to(device, non_blocking=True)
 
     optimizer.zero_grad()
-    reconstructed, _ = model(images)
-    loss = criterion(reconstructed, images)
+    output = model(images)
+    losses = criterion(output, images, step=global_step)
+    loss = losses["loss"]
     loss.backward()
     optimizer.step()
 
-    return float(loss.item()), global_step + 1
+    return _detach_metrics(losses), global_step + 1
 
 
 def validate(
@@ -256,9 +288,10 @@ def validate(
     loader: Any,
     criterion: nn.Module,
     device: torch.device,
-) -> float:
+    global_step: int,
+) -> dict[str, float]:
     model.eval()
-    total_loss = 0.0
+    total_metrics: dict[str, float] = {}
     total_batches = 0
 
     with torch.no_grad():
@@ -266,13 +299,38 @@ def validate(
             images, _ = _extract_batch(batch)
             images = images.to(device, non_blocking=True)
 
-            reconstructed, _ = model(images)
-            loss = criterion(reconstructed, images)
+            output = model(images)
+            losses = criterion(output, images, step=global_step)
+            metrics = _detach_metrics(losses)
 
-            total_loss += float(loss.item())
+            for key, value in metrics.items():
+                total_metrics[key] = total_metrics.get(key, 0.0) + value
             total_batches += 1
 
-    return total_loss / max(total_batches, 1)
+    divisor = max(total_batches, 1)
+    return {key: value / divisor for key, value in total_metrics.items()}
+
+
+def _detach_metrics(losses: dict[str, torch.Tensor]) -> dict[str, float]:
+    metrics = {}
+    for key, value in losses.items():
+        if torch.is_tensor(value):
+            metrics[key] = float(value.detach().item())
+        else:
+            metrics[key] = float(value)
+    return metrics
+
+
+def _prefix_metrics(prefix: str, metrics: dict[str, float]) -> dict[str, float]:
+    return {f"{prefix}/{key}": value for key, value in metrics.items()}
+
+
+def _format_extra_metrics(metrics: dict[str, float]) -> str:
+    parts = []
+    for key in ("recon_loss", "kl_loss", "beta"):
+        if key in metrics:
+            parts.append(f"{key}={metrics[key]:.6f}")
+    return "" if not parts else " " + " ".join(parts)
 
 
 def _extract_batch(batch: Any):

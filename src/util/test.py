@@ -8,6 +8,10 @@ import torch
 import torch.nn as nn
 
 from model.auto_encoder import AutoEncoder
+from model.loss import ReconstructionLoss
+from model.loss import VAELoss
+from model.loss import reconstruction_from_output
+from model.vae import VAE
 from util.data import _build_transform, build_dataloader
 
 LOG = logging.getLogger("util.test")
@@ -136,7 +140,8 @@ def reconstruct_image_checkpoint(
     input_tensor = transform(image).unsqueeze(0).to(device)
 
     with torch.no_grad():
-        reconstructed, _ = model(input_tensor)
+        output = model(input_tensor)
+        reconstructed = reconstruction_from_output(output)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / f"{image_path.stem}_reconstruction.png"
@@ -152,15 +157,29 @@ def reconstruct_image_checkpoint(
 
 
 def build_model(cfg: Any) -> nn.Module:
-    return AutoEncoder(cfg)
+    model_type = str(cfg.model.get("type", "auto_encoder")).lower()
+    if model_type in {"auto_encoder", "ae"}:
+        return AutoEncoder(cfg)
+    if model_type == "vae":
+        return VAE(cfg)
+    raise ValueError(f"Unsupported model type: {model_type}")
 
 
 def build_loss(cfg: Any) -> nn.Module:
     name = str(cfg.loss.name).lower()
+    if name == "vae":
+        return VAELoss(
+            reconstruction=str(cfg.loss.get("reconstruction", "l1")),
+            beta=float(cfg.loss.get("beta", 1.0)),
+            beta_start=float(cfg.loss.get("beta_start", 0.0)),
+            beta_warmup_steps=int(cfg.loss.get("beta_warmup_steps", 0)),
+        )
     if name == "mse":
-        return nn.MSELoss()
+        return ReconstructionLoss("mse")
     if name == "l1":
-        return nn.L1Loss()
+        return ReconstructionLoss("l1")
+    if name == "bce":
+        return ReconstructionLoss("bce")
     raise ValueError(f"Unsupported loss: {cfg.loss.name}")
 
 
@@ -181,8 +200,10 @@ def evaluate(
             images, _ = _extract_batch(batch)
             images = images.to(device, non_blocking=True)
 
-            reconstructed, _ = model(images)
-            loss = criterion(reconstructed, images)
+            output = model(images)
+            losses = criterion(output, images)
+            loss = losses["loss"]
+            reconstructed = reconstruction_from_output(output)
 
             total_loss += float(loss.item())
             total_batches += 1
