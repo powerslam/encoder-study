@@ -5,3 +5,4 @@ multirun/
 wandb/
 test_outputs/
 checkpoints/
+reference/
